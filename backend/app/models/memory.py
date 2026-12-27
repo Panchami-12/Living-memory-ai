@@ -1,12 +1,20 @@
+
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Integer, String, Text, JSON
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Integer,
+    String,
+    Text,
+    JSON,
+    Float,
+)
 
 from app.core.database import Base
 
 
 class Memory(Base):
-
     __tablename__ = "memories"
 
     id = Column(
@@ -36,31 +44,75 @@ class Memory(Base):
         nullable=False,
         default=1
     )
+
     # Link this memory to a person's profile
     profile_id = Column(
-    Integer,
-    nullable=True,
-    index=True
+        Integer,
+        nullable=True,
+        index=True
     )
+
     created_at = Column(
         DateTime,
         default=datetime.utcnow
     )
-    # Profiles that must not be allowed to view this memory
+
+    # Profiles excluded from viewing this memory
     hidden_from_profile_ids = Column(
         JSON,
         nullable=False,
         default=list
     )
-    # =====================================================
-    # PHOTO / IMAGE
-    # =====================================================
 
+    # PHOTO / IMAGE
     image_url = Column(
         String(500),
         nullable=True
     )
+
+    # AUDIO
     audio_url = Column(
-    String(500),
-    nullable=True
-)
+        String(500),
+        nullable=True
+    )
+
+    # PHOTO ANALYSIS / GEOTAG DETAILS
+    photo_latitude = Column(
+        Float,
+        nullable=True
+    )
+
+    photo_longitude = Column(
+        Float,
+        nullable=True
+    )
+
+    photo_location_text = Column(
+        String(500),
+        nullable=True
+    )
+
+    photo_capture_date = Column(
+        String(255),
+        nullable=True
+    )
+
+    photo_capture_date_source = Column(
+        String(20),
+        nullable=True
+    )
+
+    photo_gps_source = Column(
+        String(50),
+        nullable=True
+    )
+
+    photo_camera_make = Column(
+        String(100),
+        nullable=True
+    )
+
+    photo_camera_model = Column(
+        String(150),
+        nullable=True
+    )

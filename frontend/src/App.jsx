@@ -11,6 +11,68 @@ import VoiceRecorder from "./VoiceRecorder";
 import GrandparentsMode from "./GrandparentsMode";
 const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8001";
 const TTS_API = import.meta.env.VITE_TTS_API_URL || "http://127.0.0.1:8002";
+
+// Display photo analysis that has been saved with a memory.
+function SavedPhotoMetadata({ memory }) {
+  const hasCoordinates =
+    memory.photo_latitude !== null &&
+    memory.photo_latitude !== undefined &&
+    memory.photo_longitude !== null &&
+    memory.photo_longitude !== undefined;
+
+  const hasDetails =
+    hasCoordinates ||
+    memory.photo_location_text ||
+    memory.photo_capture_date ||
+    memory.photo_camera_make ||
+    memory.photo_camera_model;
+
+  if (!hasDetails) return null;
+
+  const latitude = hasCoordinates ? Number(memory.photo_latitude) : null;
+  const longitude = hasCoordinates ? Number(memory.photo_longitude) : null;
+  const mapUrl = hasCoordinates
+    ? `https://www.openstreetmap.org/?mlat=${latitude}&mlon=${longitude}#map=16/${latitude}/${longitude}`
+    : null;
+
+  return (
+    <div className="photo-metadata saved-photo-metadata">
+      <h4>📍 Saved Photo Details</h4>
+      {memory.photo_location_text && (
+        <p>
+          <strong>Location:</strong> {memory.photo_location_text}
+        </p>
+      )}
+      {memory.photo_capture_date && (
+        <p>
+          <strong>Capture date:</strong> {memory.photo_capture_date}
+        </p>
+      )}
+      {hasCoordinates && (
+        <>
+          <p>
+            <strong>Coordinates:</strong> {latitude.toFixed(6)},{" "}
+            {longitude.toFixed(6)}
+          </p>
+          <a href={mapUrl} target="_blank" rel="noreferrer">
+            View saved location on map ↗
+          </a>
+        </>
+      )}
+      {(memory.photo_camera_make || memory.photo_camera_model) && (
+        <p>
+          <strong>Camera:</strong>{" "}
+          {[memory.photo_camera_make, memory.photo_camera_model]
+            .filter(Boolean)
+            .join(" ")}
+        </p>
+      )}
+      {memory.photo_gps_source && (
+        <small>Location source: {memory.photo_gps_source}</small>
+      )}
+    </div>
+  );
+}
 function App() {
   // =====================================================
   // AUTH
@@ -77,7 +139,9 @@ function App() {
   const [selectedImage, setSelectedImage] = useState(null);
   const [imagePreview, setImagePreview] = useState("");
   const [uploadingImage, setUploadingImage] = useState(false);
-
+  const [photoMetadata, setPhotoMetadata] = useState(null);
+  const [checkingPhotoMetadata, setCheckingPhotoMetadata] = useState(false);
+  const [photoMetadataError, setPhotoMetadataError] = useState("");
   // =====================================================
   // AUDIO
   // =====================================================
@@ -2006,7 +2070,7 @@ function App() {
   // IMAGE
   // =====================================================
 
-  const handleImageSelect = (event) => {
+  const handleImageSelect = async (event) => {
     const file = event.target.files?.[0];
 
     if (!file) return;
@@ -2031,20 +2095,39 @@ function App() {
     }
 
     setImagePreview(URL.createObjectURL(file));
-
+    setPhotoMetadata(null);
+    setPhotoMetadataError("");
+    setCheckingPhotoMetadata(true);
     setMemoryMessage("");
-  };
 
-  const clearSelectedImage = () => {
-    setSelectedImage(null);
+    try {
+      const formData = new FormData();
+      formData.append("image", file);
 
-    if (imagePreview) {
-      URL.revokeObjectURL(imagePreview);
+      const response = await apiFetch(
+        `${API}/memories/extract-photo-metadata`,
+        {
+          method: "POST",
+          body: formData,
+        },
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not analyse photo metadata.");
+      }
+
+      setPhotoMetadata(data);
+    } catch (error) {
+      console.error("Photo metadata error:", error);
+      setPhotoMetadataError(error.message || "Photo metadata analysis failed.");
+    } finally {
+      setCheckingPhotoMetadata(false);
     }
-
-    setImagePreview("");
   };
 
+  // Upload the selected photo after its memory record has been created.
   const uploadMemoryImage = async (memoryId) => {
     if (!selectedImage) return true;
 
@@ -2052,7 +2135,6 @@ function App() {
 
     try {
       const formData = new FormData();
-
       formData.append("image", selectedImage);
 
       const response = await apiFetch(`${API}/memories/${memoryId}/image`, {
@@ -2069,9 +2151,7 @@ function App() {
       return true;
     } catch (error) {
       console.error("Image upload error:", error);
-
       setMemoryMessage(error.message || "Could not upload image.");
-
       return false;
     } finally {
       setUploadingImage(false);
@@ -2361,6 +2441,18 @@ function App() {
       setFamilyLoginLoading(false);
     }
   };
+  const clearSelectedImage = () => {
+    setSelectedImage(null);
+
+    if (imagePreview) {
+      URL.revokeObjectURL(imagePreview);
+    }
+
+    setImagePreview("");
+    setPhotoMetadata(null);
+    setPhotoMetadataError("");
+    setCheckingPhotoMetadata(false);
+  };
   // =====================================================
   // LOGOUT
   // =====================================================
@@ -2513,6 +2605,14 @@ function App() {
           user_id: userId,
           profile_id: selectedProfileId ? Number(selectedProfileId) : null,
           hidden_from_profile_ids: hiddenFromProfileIds,
+          photo_latitude: photoMetadata?.latitude ?? null,
+          photo_longitude: photoMetadata?.longitude ?? null,
+          photo_location_text: photoMetadata?.location_text ?? null,
+          photo_capture_date: photoMetadata?.capture_date ?? null,
+          photo_capture_date_source: photoMetadata?.capture_date_source ?? null,
+          photo_gps_source: photoMetadata?.gps_source ?? null,
+          photo_camera_make: photoMetadata?.camera_make ?? null,
+          photo_camera_model: photoMetadata?.camera_model ?? null,
         }),
       });
 
@@ -4089,6 +4189,8 @@ function App() {
 
                             <p>{memory.content}</p>
 
+                            <SavedPhotoMetadata memory={memory} />
+
                             <div className="memory-actions">
                               <button
                                 type="button"
@@ -4290,6 +4392,67 @@ function App() {
                           >
                             {ui.removePhoto}
                           </button>
+                        </div>
+                      )}
+
+                      {checkingPhotoMetadata && (
+                        <p className="message">Analysing photo details...</p>
+                      )}
+
+                      {photoMetadataError && (
+                        <p className="message">{photoMetadataError}</p>
+                      )}
+
+                      {photoMetadata && (
+                        <div className="photo-metadata">
+                          <h4>📍 Photo Details</h4>
+
+                          {photoMetadata.capture_date && (
+                            <p>
+                              <strong>Capture Date:</strong>{" "}
+                              {photoMetadata.capture_date}
+                            </p>
+                          )}
+
+                          {(photoMetadata.camera_make ||
+                            photoMetadata.camera_model) && (
+                            <p>
+                              <strong>Camera:</strong>{" "}
+                              {[
+                                photoMetadata.camera_make,
+                                photoMetadata.camera_model,
+                              ]
+                                .filter(Boolean)
+                                .join(" ")}
+                            </p>
+                          )}
+
+                          {photoMetadata.has_gps ? (
+                            <>
+                              <p>
+                                <strong>Latitude:</strong>{" "}
+                                {photoMetadata.latitude}
+                              </p>
+                              <p>
+                                <strong>Longitude:</strong>{" "}
+                                {photoMetadata.longitude}
+                              </p>
+
+                              <a
+                                href={photoMetadata.map_url}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                View photo location on map ↗
+                              </a>
+                            </>
+                          ) : (
+                            <p>{photoMetadata.message}</p>
+                          )}
+
+                          {!photoMetadata.has_exif && (
+                            <p>No EXIF information is available.</p>
+                          )}
                         </div>
                       )}
                     </div>
@@ -4544,6 +4707,8 @@ function App() {
 
                         <p>{memory.content}</p>
 
+                        <SavedPhotoMetadata memory={memory} />
+
                         <div className="memory-meta">
                           <span>
                             {ui[memory.memory_type] ||
@@ -4605,51 +4770,6 @@ function App() {
                 </div>
 
                 <div className="profiles-grid">
-                  <article className="profile-card">
-                    <div className="profile-avatar">👩</div>
-
-                    <h3>{profileMoreUi.mom}</h3>
-
-                    <span className="profile-relation">{profileUi.mother}</span>
-
-                    <p>{profileUi.motherDescription}</p>
-
-                    <button
-                      type="button"
-                      className="primary-button"
-                      onClick={() => {
-                        setActiveProfileFilter(null);
-                        setSearch("Mom");
-
-                        setActivePage("memories");
-                      }}
-                    >
-                      {profileUi.viewMemories}
-                    </button>
-                  </article>
-
-                  <article className="profile-card">
-                    <div className="profile-avatar">👨</div>
-
-                    <h3>{profileMoreUi.dad}</h3>
-
-                    <span className="profile-relation">{profileUi.father}</span>
-
-                    <p>{profileUi.fatherDescription}</p>
-
-                    <button
-                      type="button"
-                      className="primary-button"
-                      onClick={() => {
-                        setSearch("Dad");
-
-                        setActivePage("memories");
-                      }}
-                    >
-                      {profileUi.viewMemories}
-                    </button>
-                  </article>
-
                   {profiles.map((profile) => (
                     <article className="profile-card" key={profile.id}>
                       <div className="profile-avatar">👤</div>
@@ -5168,6 +5288,7 @@ function App() {
                                 )
                               : wt.savedMemory}
                           </small>
+                          <SavedPhotoMetadata memory={memory} />
                           <button
                             type="button"
                             className="lm-text-button"

@@ -1,3 +1,4 @@
+
 from datetime import datetime
 
 from pydantic import BaseModel, Field
@@ -15,6 +16,16 @@ class MemoryCreate(BaseModel):
     profile_id: int | None = None
     hidden_from_profile_ids: list[int] = Field(default_factory=list)
 
+    # PHOTO ANALYSIS / GEOTAG DETAILS
+    photo_latitude: float | None = None
+    photo_longitude: float | None = None
+    photo_location_text: str | None = None
+    photo_capture_date: str | None = None
+    photo_capture_date_source: str | None = None
+    photo_gps_source: str | None = None
+    photo_camera_make: str | None = None
+    photo_camera_model: str | None = None
+
 
 # =========================================================
 # UPDATE MEMORY
@@ -27,6 +38,16 @@ class MemoryUpdate(BaseModel):
     user_id: int | None = None
     profile_id: int | None = None
     hidden_from_profile_ids: list[int] | None = None
+
+    # PHOTO ANALYSIS / GEOTAG DETAILS
+    photo_latitude: float | None = None
+    photo_longitude: float | None = None
+    photo_location_text: str | None = None
+    photo_capture_date: str | None = None
+    photo_capture_date_source: str | None = None
+    photo_gps_source: str | None = None
+    photo_camera_make: str | None = None
+    photo_camera_model: str | None = None
 
 
 # =========================================================
@@ -45,6 +66,16 @@ class MemoryResponse(BaseModel):
     audio_url: str | None = None
     hidden_from_profile_ids: list[int] = Field(default_factory=list)
 
+    # PHOTO ANALYSIS / GEOTAG DETAILS
+    photo_latitude: float | None = None
+    photo_longitude: float | None = None
+    photo_location_text: str | None = None
+    photo_capture_date: str | None = None
+    photo_capture_date_source: str | None = None
+    photo_gps_source: str | None = None
+    photo_camera_make: str | None = None
+    photo_camera_model: str | None = None
+
     class Config:
         from_attributes = True
 
@@ -56,7 +87,5 @@ class MemoryResponse(BaseModel):
 class ChatRequest(BaseModel):
     question: str
     user_id: int = 1
-    # profile_id identifies whose memories the question is about.
     profile_id: int | None = None
-    # viewer_profile_id identifies who is asking and whose privacy applies.
     viewer_profile_id: int | None = None

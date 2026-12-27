@@ -124,6 +124,37 @@ def add_missing_columns():
             ADD COLUMN hidden_from_profile_ids JSON
             NOT NULL DEFAULT '[]'
         """,
+        "photo_latitude": """
+    ALTER TABLE memories ADD COLUMN photo_latitude FLOAT
+""",
+
+"photo_longitude": """
+    ALTER TABLE memories ADD COLUMN photo_longitude FLOAT
+""",
+
+"photo_location_text": """
+    ALTER TABLE memories ADD COLUMN photo_location_text VARCHAR(500)
+""",
+
+"photo_capture_date": """
+    ALTER TABLE memories ADD COLUMN photo_capture_date VARCHAR(255)
+""",
+
+"photo_capture_date_source": """
+    ALTER TABLE memories ADD COLUMN photo_capture_date_source VARCHAR(20)
+""",
+
+"photo_gps_source": """
+    ALTER TABLE memories ADD COLUMN photo_gps_source VARCHAR(50)
+""",
+
+"photo_camera_make": """
+    ALTER TABLE memories ADD COLUMN photo_camera_make VARCHAR(100)
+""",
+
+"photo_camera_model": """
+    ALTER TABLE memories ADD COLUMN photo_camera_model VARCHAR(150)
+""",
     }
 
     for column_name, sql_statement in migrations.items():

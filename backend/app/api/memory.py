@@ -6,9 +6,16 @@ import re
 import tempfile
 import urllib.request
 import mimetypes
+from io import BytesIO
+from pathlib import Path
 
+try:
+    import pytesseract
+except ImportError:
+    pytesseract = None
+
+from PIL import Image, ImageOps, UnidentifiedImageError
 from fastapi.responses import FileResponse, Response
-
 from app.services.storage_service import (
     IMAGE_BUCKET,
     AUDIO_BUCKET,
@@ -19,7 +26,6 @@ from app.services.storage_service import (
     delete_private_file,
     remove_memory_files as remove_stored_memory_files,
 )
-from pathlib import Path
 from indic_transliteration import sanscript
 from indic_transliteration.sanscript import transliterate
 from dotenv import load_dotenv
@@ -43,6 +49,13 @@ from app.models.memory import Memory
 from app.models.profile import Profile
 from app.schemas.memory import MemoryCreate, MemoryUpdate, MemoryResponse, ChatRequest
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
+TESSERACT_CMD = os.getenv(
+    "TESSERACT_CMD",
+    r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+)
+if pytesseract is not None and Path(TESSERACT_CMD).is_file():
+    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 gemini_client = (
@@ -229,6 +242,14 @@ audio_url=(
     if memory.audio_url else None
 ),
         hidden_from_profile_ids=memory.hidden_from_profile_ids or [],
+        photo_latitude=memory.photo_latitude,
+        photo_longitude=memory.photo_longitude,
+        photo_location_text=memory.photo_location_text,
+        photo_capture_date=memory.photo_capture_date,
+        photo_capture_date_source=memory.photo_capture_date_source,
+        photo_gps_source=memory.photo_gps_source,
+        photo_camera_make=memory.photo_camera_make,
+        photo_camera_model=memory.photo_camera_model,
     )
 
     if viewer_profile_id is not None:
@@ -604,6 +625,14 @@ def create_memory(
         user_id=data.user_id,
         profile_id=data.profile_id,
         hidden_from_profile_ids=hidden_profile_ids,
+        photo_latitude=data.photo_latitude,
+        photo_longitude=data.photo_longitude,
+        photo_location_text=data.photo_location_text,
+        photo_capture_date=data.photo_capture_date,
+        photo_capture_date_source=data.photo_capture_date_source,
+        photo_gps_source=data.photo_gps_source,
+        photo_camera_make=data.photo_camera_make,
+        photo_camera_model=data.photo_camera_model,
     )
 
     db.add(new_memory)
@@ -1139,6 +1168,393 @@ async def transcribe_memory_audio(
 
 
 
+def _exif_number(value):
+    """Convert an EXIF rational value into a float safely."""
+    try:
+        return float(value)
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+
+def _gps_coordinate(values, reference):
+    """Convert EXIF GPS degrees/minutes/seconds into decimal degrees."""
+    if not values or len(values) != 3:
+        return None
+
+    parts = [_exif_number(value) for value in values]
+    if any(value is None for value in parts):
+        return None
+
+    decimal = parts[0] + parts[1] / 60 + parts[2] / 3600
+
+    if isinstance(reference, bytes):
+        reference = reference.decode("ascii", errors="ignore")
+
+    reference = str(reference or "").strip().upper()
+    if reference in ("S", "W"):
+        decimal = -decimal
+    elif reference not in ("N", "E"):
+        return None
+
+    return round(decimal, 7)
+
+
+def _valid_coordinates(latitude, longitude):
+    """Return True only for a complete, geographically valid coordinate pair."""
+    return (
+        latitude is not None
+        and longitude is not None
+        and -90 <= latitude <= 90
+        and -180 <= longitude <= 180
+    )
+
+
+def extract_geotag_from_image_text(photo):
+    """
+    Read location, coordinates and capture date printed on a photo.
+
+    GPS Map Camera commonly places these details in a banner near the
+    bottom of the image. OCR is run on that region first, then the full
+    image if labelled coordinates were not found.
+    """
+    if pytesseract is None:
+        return {
+            "latitude": None,
+            "longitude": None,
+            "location_text": None,
+            "capture_date": None,
+            "ocr_available": False,
+        }
+
+    try:
+        oriented = ImageOps.exif_transpose(photo).convert("RGB")
+        width, height = oriented.size
+
+        # GPS camera watermarks are commonly placed in the lower portion.
+        lower_region = oriented.crop(
+            (0, int(height * 0.52), width, height)
+        )
+        if lower_region.width < 1600:
+            scale = min(3, max(2, 1600 // max(1, lower_region.width)))
+            lower_region = lower_region.resize(
+                (lower_region.width * scale, lower_region.height * scale)
+            )
+
+        ocr_text = pytesseract.image_to_string(
+            lower_region,
+            config="--oem 3 --psm 6",
+            lang="eng",
+        )
+
+        # If the watermark is not near the bottom or OCR found no labelled
+        # coordinates, make one full-image pass.
+        coordinate_pattern = re.compile(
+            r"\b(?:lat|latitude)\s*[:=]?\s*(-?\d{1,2}\.\d+)"
+            r".{0,100}?"
+            r"\b(?:lon|long|longitude)\s*[:=]?\s*(-?\d{1,3}\.\d+)",
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not coordinate_pattern.search(ocr_text):
+            full_text = pytesseract.image_to_string(
+                oriented,
+                config="--oem 3 --psm 11",
+                lang="eng",
+            )
+            ocr_text = "\n".join((ocr_text, full_text))
+
+    except Exception as error:
+        # OCR must never prevent an otherwise valid photo upload.
+        print(f"Photo OCR warning: {error}")
+        return {
+            "latitude": None,
+            "longitude": None,
+            "location_text": None,
+            "capture_date": None,
+            "ocr_available": False,
+        }
+
+    latitude = None
+    longitude = None
+
+    # GPS Map Camera format: "Lat 12.828814° Long 77.590226°".
+    labelled_match = coordinate_pattern.search(ocr_text)
+    if labelled_match:
+        try:
+            latitude = float(labelled_match.group(1))
+            longitude = float(labelled_match.group(2))
+        except (TypeError, ValueError):
+            latitude = None
+            longitude = None
+
+    # Also support formats such as "12.828814 N, 77.590226 E".
+    if not _valid_coordinates(latitude, longitude):
+        directional_match = re.search(
+            r"(-?\d{1,2}\.\d+)\s*°?\s*([NS])"
+            r"[\s,;]+"
+            r"(-?\d{1,3}\.\d+)\s*°?\s*([EW])",
+            ocr_text,
+            re.IGNORECASE,
+        )
+        if directional_match:
+            latitude = float(directional_match.group(1))
+            longitude = float(directional_match.group(3))
+            if directional_match.group(2).upper() == "S":
+                latitude = -abs(latitude)
+            else:
+                latitude = abs(latitude)
+            if directional_match.group(4).upper() == "W":
+                longitude = -abs(longitude)
+            else:
+                longitude = abs(longitude)
+
+    if not _valid_coordinates(latitude, longitude):
+        latitude = None
+        longitude = None
+    else:
+        latitude = round(latitude, 7)
+        longitude = round(longitude, 7)
+
+    location_text = None
+    state_names = (
+        "Karnataka",
+        "Tamil Nadu",
+        "Kerala",
+        "Andhra Pradesh",
+        "Telangana",
+        "Maharashtra",
+        "Goa",
+        "Delhi",
+        "Rajasthan",
+        "Gujarat",
+    )
+
+    for line in ocr_text.splitlines():
+        candidate = re.sub(r"\s+", " ", line).strip(" \t|")
+        if "gps map camera" in candidate.casefold():
+            continue
+
+        parts = [part.strip(" ~|=_") for part in candidate.split(",")]
+        state_index = None
+        state_name = None
+
+        for index, part in enumerate(parts):
+            for state in state_names:
+                if state.casefold() in part.casefold():
+                    state_index = index
+                    state_name = state
+                    break
+            if state_index is not None:
+                break
+
+        if state_index is None or state_index == 0:
+            continue
+
+        # OCR can prepend a few logo/map characters. The final word in the
+        # segment immediately before the state is usually the city/locality.
+        city_tokens = re.findall(
+            r"[A-Za-z][A-Za-z'-]*",
+            parts[state_index - 1],
+        )
+        if not city_tokens:
+            continue
+
+        city = city_tokens[-1]
+        has_india = any("india" in part.casefold() for part in parts[state_index + 1:])
+        if has_india:
+            location_text = f"{city}, {state_name}, India"
+        else:
+            location_text = f"{city}, {state_name}"
+        break
+
+    date_pattern = re.compile(
+        r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)?"
+        r"\s*,?\s*"
+        r"\d{1,2}[/-]\d{1,2}[/-]\d{4}"
+        r"(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?)?"
+        r"(?:\s*GMT\s*[+-]\s*\d{1,2}:?\d{2})?",
+        re.IGNORECASE,
+    )
+    date_match = date_pattern.search(ocr_text)
+    capture_date = (
+        re.sub(r"\s+", " ", date_match.group(0)).strip(" ,")
+        if date_match else None
+    )
+
+    return {
+        "latitude": latitude,
+        "longitude": longitude,
+        "location_text": location_text,
+        "capture_date": capture_date,
+        "ocr_available": True,
+    }
+
+
+@router.post("/extract-photo-metadata")
+async def extract_photo_metadata(
+    image: UploadFile = File(...),
+):
+    """
+    Extract EXIF and visible GPS watermark information locally.
+
+    The image is read in memory only. This endpoint does not store it,
+    change the original image, or send it to an external service.
+    """
+    allowed_types = {
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+    }
+
+    content_type = (
+        (image.content_type or "")
+        .split(";")[0]
+        .strip()
+        .lower()
+    )
+
+    if content_type not in allowed_types:
+        raise HTTPException(
+            status_code=400,
+            detail="Only JPG, PNG, WEBP and GIF images are supported.",
+        )
+
+    contents = await image.read(15 * 1024 * 1024 + 1)
+    if not contents:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded image is empty.",
+        )
+
+    if len(contents) > 15 * 1024 * 1024:
+        raise HTTPException(
+            status_code=413,
+            detail="Image must be smaller than 15 MB.",
+        )
+
+    try:
+        with Image.open(BytesIO(contents)) as photo:
+            photo.load()
+            exif = photo.getexif()
+
+            exif_capture_date = (
+                exif.get(36867)
+                or exif.get(36868)
+                or exif.get(306)
+            )
+            camera_make = exif.get(271)
+            camera_model = exif.get(272)
+
+            gps_data = {}
+            try:
+                gps_data = exif.get_ifd(34853)
+            except (KeyError, AttributeError, TypeError, ValueError):
+                gps_data = {}
+
+            latitude = _gps_coordinate(
+                gps_data.get(2),
+                gps_data.get(1),
+            )
+            longitude = _gps_coordinate(
+                gps_data.get(4),
+                gps_data.get(3),
+            )
+
+            has_exif_gps = _valid_coordinates(latitude, longitude)
+            gps_source = "EXIF" if has_exif_gps else None
+
+            capture_date = exif_capture_date
+            location_text = None
+            ocr_available = pytesseract is not None
+
+            # OCR is used as a fallback for GPS Map Camera-style watermarks.
+            if not has_exif_gps or not capture_date:
+                ocr_data = extract_geotag_from_image_text(photo)
+
+                if latitude is None:
+                    latitude = ocr_data.get("latitude")
+                if longitude is None:
+                    longitude = ocr_data.get("longitude")
+                if not capture_date:
+                    capture_date = ocr_data.get("capture_date")
+
+                location_text = ocr_data.get("location_text")
+                ocr_available = ocr_data.get("ocr_available", False)
+
+                if (
+                    not has_exif_gps
+                    and _valid_coordinates(latitude, longitude)
+                ):
+                    gps_source = "OCR — verify coordinates"
+
+            has_gps = _valid_coordinates(latitude, longitude)
+            map_url = None
+
+            if has_gps:
+                map_url = (
+                    "https://www.openstreetmap.org/"
+                    f"?mlat={latitude}&mlon={longitude}"
+                    f"#map=16/{latitude}/{longitude}"
+                )
+
+            def clean_value(value):
+                if isinstance(value, bytes):
+                    return (
+                        value.decode("utf-8", errors="ignore")
+                        .strip("\x00 ")
+                        .strip()
+                        or None
+                    )
+                return str(value).strip() if value else None
+
+            capture_date_source = (
+                "EXIF" if exif_capture_date
+                else "OCR" if capture_date
+                else None
+            )
+
+            if has_gps:
+                message = (
+                    "GPS location detected from EXIF."
+                    if gps_source == "EXIF"
+                    else "GPS details detected from visible photo text. "
+                         "Please verify before saving."
+                )
+            elif not ocr_available:
+                message = (
+                    "No EXIF GPS data found. OCR is not available "
+                    "in this backend environment."
+                )
+            else:
+                message = "No GPS location found in this photo."
+
+            return {
+                "has_exif": bool(exif),
+                "capture_date": clean_value(capture_date),
+                "capture_date_source": capture_date_source,
+                "camera_make": clean_value(camera_make),
+                "camera_model": clean_value(camera_model),
+                "has_gps": has_gps,
+                "latitude": latitude if has_gps else None,
+                "longitude": longitude if has_gps else None,
+                "location_text": location_text,
+                "gps_source": gps_source,
+                "map_url": map_url,
+                "ocr_available": ocr_available,
+                "message": message,
+            }
+
+    except HTTPException:
+        raise
+    except (UnidentifiedImageError, OSError, ValueError) as error:
+        print(f"Photo metadata read warning: {error}")
+        raise HTTPException(
+            status_code=400,
+            detail="Could not read this image's metadata.",
+        ) from error
+
+
 # =========================================================
 # UPLOAD MEMORY IMAGE
 # =========================================================
@@ -1238,7 +1654,7 @@ async def upload_memory_image(
     for old_extension in (".jpg", ".png", ".webp", ".gif"):
         old_file = IMAGE_DIR / f"memory_{memory_id}{old_extension}"
 
-        if not storage_enabled() or old_file.suffix != extension:
+        if storage_enabled() or old_extension != extension:
             old_file.unlink(missing_ok=True)
 
     # Remove the previous cloud object after successful replacement.
@@ -1441,7 +1857,7 @@ async def upload_memory_audio(
     ):
         old_file = AUDIO_DIR / f"memory_{memory_id}{old_extension}"
 
-        if not storage_enabled() or old_file.suffix != extension:
+        if storage_enabled() or old_extension != extension:
             old_file.unlink(missing_ok=True)
 
     # Remove the previous cloud object after successful replacement.
@@ -1608,7 +2024,19 @@ def update_memory(
             db,
         )
 
-    for field in ("title", "content", "memory_type"):
+    for field in (
+        "title",
+        "content",
+        "memory_type",
+        "photo_latitude",
+        "photo_longitude",
+        "photo_location_text",
+        "photo_capture_date",
+        "photo_capture_date_source",
+        "photo_gps_source",
+        "photo_camera_make",
+        "photo_camera_model",
+    ):
         if field in update_data:
             setattr(memory, field, update_data[field])
 
@@ -1628,18 +2056,29 @@ def delete_memory(
 ):
     memory = (
         db.query(Memory)
-        .filter(Memory.id == memory_id, Memory.user_id == user_id)
+        .filter(
+            Memory.id == memory_id,
+            Memory.user_id == user_id,
+        )
         .first()
     )
+
     if memory is None:
-        raise HTTPException(status_code=404, detail="Memory not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Memory not found",
+        )
+
     image_ref = memory.image_url
     audio_ref = memory.audio_url
+
     db.delete(memory)
     db.commit()
+
     remove_memory_files(
-     memory_id,
-     image_ref=image_ref,
-     audio_ref=audio_ref,
+        memory_id,
+        image_ref=image_ref,
+        audio_ref=audio_ref,
     )
+
     return {"message": "Memory deleted successfully"}
